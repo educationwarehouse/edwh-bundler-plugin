@@ -15,12 +15,13 @@ from typing import Optional
 
 import dotenv
 import edwh
+import invoke
 import tomlkit
 import yaml
 from edwarp import extract_contents_for_css, extract_contents_for_js, prepend_global_css_variables, truthy
 from edwh import improved_task as task
+from ewok import Context
 from expandvars import expandvars
-from invoke import Context
 
 
 def now():
@@ -147,11 +148,11 @@ def load_config(fname: str = DEFAULT_INPUT, strict=True, verbose=False) -> dict[
 
 
 @contextmanager
-def start_buffer(temp: str | typing.IO = TEMP_OUTPUT) -> typing.IO:
+def start_buffer(temp: str | Path | typing.IO = TEMP_OUTPUT) -> typing.Iterator[typing.IO]:
     """
     Open a temp buffer file in append mode and first remove old version if that exists
     """
-    if isinstance(temp, io.IOBase):
+    if not isinstance(temp, (str, Path)):
         # already writable like io.StringIO or sys.stdout
         yield temp
         return
@@ -177,7 +178,7 @@ def cli_or_config(
     key: typing.Hashable,
     is_bool: bool = True,
     default: typing.Any = None,
-) -> bool | typing.Any:
+) -> typing.Any:
     """
     Get a setting from either the config yaml or the cli (used to override config)
     cli > config > default
@@ -210,7 +211,7 @@ def replace_placeholders(raw_string: str) -> str:
     return ENV_VAR_RE.sub(replacer, raw_string)
 
 
-def _fill_variables_from_dotenv(source: str | list[str] | dict[str, typing.Any] | None) -> dict[str, typing.Any]:
+def _fill_variables_from_dotenv(source: typing.Any) -> typing.Any:
     """
     Load ${VARIABLES} from .env and environmnt
     """
@@ -228,7 +229,7 @@ def _fill_variables_from_dotenv(source: str | list[str] | dict[str, typing.Any] 
     return source
 
 
-def _fill_variables(setting: str | dict, variables: dict[re.Pattern, str]) -> str | dict[str, str] | list[str]:
+def _fill_variables(setting: typing.Any, variables: dict[re.Pattern, str]) -> typing.Any:
     """
     If a string is passed as setting, the $variables in the string are filled.
     E.g. "$in_app/path/to/css" + {'in_app': 'apps/cmsx'} -> 'apps/cmsx/path/to/css'
@@ -263,7 +264,14 @@ def fill_variables(setting: dict, variables: dict[re.Pattern, str]) -> dict[str,
     """
 
 
-def fill_variables(setting: str | dict, variables: dict[re.Pattern, str]) -> str | dict[str, str] | list[str]:
+@typing.overload
+def fill_variables(setting: str | Path | typing.IO, variables: dict[re.Pattern, str]) -> str | Path | typing.IO:
+    """
+    Output targets: strings are filled, Paths and IO objects (e.g. sys.stdout or io.StringIO) are passed through.
+    """
+
+
+def fill_variables(setting: typing.Any, variables: dict[re.Pattern, str]) -> typing.Any:
     """
     Fill in $variables in a dynamic setting. Also load $VARIABLES from .env
     E.g. "$in_app/path/to/${APPNAME}/css" + {'in_app': 'apps/cmsx'} + APPNAME=myapp -> 'apps/cmsx/path/to/myapp/css'
@@ -279,10 +287,10 @@ def _regexify_settings(setting_dict: dict[str, typing.Any]) -> dict[re.Pattern, 
     return {re.compile(rf"\${key}"): value for key, value in setting_dict.items()}
 
 
-def store_file_hash(input_filename: str, output_filename: str = None):
+def store_file_hash(input_filename: str | Path, output_filename: str | None = None):
     if output_filename is None:
         output_filename = f"{input_filename}.hash"
-    c = Context()
+    c = invoke.Context()
     file_hash = calculate_file_hash(c, input_filename)
     with open(output_filename, "w") as f:
         f.write(file_hash)
@@ -291,21 +299,23 @@ def store_file_hash(input_filename: str, output_filename: str = None):
 
 class FileHandler(typing.Protocol):
     # bijv. extract_contents_for_js, extract_contents_for_css
+    __name__: str
+
     def __call__(
-        self, file: dict | str, settings: dict, cache: bool = True, minify: bool = True, verbose: bool = False
+        self, file: typing.Any, settings: dict, cache: bool = ..., minify: bool = ..., verbose: bool = ...
     ) -> str: ...
 
 
 def _handle_files(
-    files: list,
+    files: list | None,
     callback: FileHandler,
-    output: str | typing.IO,
+    output: str | Path | typing.IO,
     verbose: bool,
     use_cache: bool,
     minify: bool,
     store_hash: bool,
     settings: dict,
-    postprocess: typing.Callable[[str, dict], str] = None,
+    postprocess: typing.Callable[[str, dict], str] | None = None,
 ):
     """
     Execute 'callback' (js or css specific) on all 'files'
@@ -322,7 +332,7 @@ def _handle_files(
     re_settings = _regexify_settings(settings)
 
     output = fill_variables(output, re_settings)
-    files = [fill_variables(f, re_settings) for f in files]
+    files = [fill_variables(f, re_settings) for f in files or []]
     settings = fill_variables(settings, re_settings)
 
     if verbose:
@@ -377,7 +387,8 @@ def _handle_files(
     if verbose:
         print(f"Written final bundle to {output}", file=sys.stderr)
 
-    if store_hash:
+    if store_hash and isinstance(output, (str, Path)):
+        # can't hash an in-memory buffer or stdout
         hash_file = store_file_hash(output)
 
         print((output, hash_file))
@@ -390,15 +401,15 @@ def _handle_files(
 @task(iterable=["files"])
 def build_js(
     _,
-    files: list[str] = None,
+    files: list[str] | None = None,
     config: str = DEFAULT_INPUT,
     verbose: bool = False,
     # overrule config:
-    output: str | typing.IO = None,  # DEFAULT_OUTPUT_JS
-    minify: bool = None,
-    use_cache: bool = None,
-    save_hash: bool = None,
-    version: str = None,
+    output: str | typing.IO | None = None,  # DEFAULT_OUTPUT_JS
+    minify: bool | None = None,
+    use_cache: bool | None = None,
+    save_hash: bool | None = None,
+    version: str | None = None,
     stdout: bool = False,  # overrides output
     name: Optional[str] = None,
 ):
@@ -408,18 +419,18 @@ def build_js(
     configs = load_config(config)
 
     results = {}
-    for config_name, config in configs.items():
+    for config_name, config_dict in configs.items():
         if name and config_name != name:
             continue
         if verbose:
             print(f"Starting on JS for `{config_name}`")
 
-        files = files or config.get("js")
+        files = files or config_dict.get("js")
 
         if not files:
             raise NotFound("js")
 
-        settings = config.get("config", {})
+        settings = config_dict.get("config", {})
 
         settings["version"] = cli_or_config(version, settings, "version", is_bool=False, default="latest")
 
@@ -442,15 +453,40 @@ def build_js(
 
 
 # import version:
+@typing.overload
 def bundle_js(
-    files: list[str] = None,
+    files: list[str] | None = None,
     verbose: bool = False,
-    output: str | typing.IO = None,
+    output: None = None,
     minify: bool = True,
     use_cache: bool = True,
     save_hash: bool = False,
-    **settings,
-) -> Optional[str]:
+    **settings: typing.Any,
+) -> str: ...
+
+
+@typing.overload
+def bundle_js(
+    files: list[str] | None = None,
+    verbose: bool = False,
+    *,
+    output: str | typing.IO,
+    minify: bool = True,
+    use_cache: bool = True,
+    save_hash: bool = False,
+    **settings: typing.Any,
+) -> str | typing.IO: ...
+
+
+def bundle_js(
+    files: list[str] | None = None,
+    verbose: bool = False,
+    output: str | typing.IO | None = None,
+    minify: bool = True,
+    use_cache: bool = True,
+    save_hash: bool = False,
+    **settings: typing.Any,
+) -> str | typing.IO:
     """
     Importable version of 'build_js'.
     If output is left as None, the bundled code will be returned as a string
@@ -503,15 +539,15 @@ class NotFound(Exception):
 )
 def build_css(
     _,
-    files: list[str] = None,
+    files: list[str] | None = None,
     config: str = DEFAULT_INPUT,
     verbose: bool = False,
     # overrule config:
-    output: str | typing.IO = None,  # DEFAULT_OUTPUT_CSS
-    minify: bool = None,
-    use_cache: bool = None,
-    save_hash: bool = None,
-    version: str = None,
+    output: str | typing.IO | None = None,  # DEFAULT_OUTPUT_CSS
+    minify: bool | None = None,
+    use_cache: bool | None = None,
+    save_hash: bool | None = None,
+    version: str | None = None,
     stdout: bool = False,  # overrides output
     name: Optional[str] = None,
 ):
@@ -521,17 +557,17 @@ def build_css(
     configs = load_config(config)
 
     result = {}
-    for config_name, config in configs.items():
+    for config_name, config_dict in configs.items():
         if name and config_name != name:
             continue
         if verbose:
             print(f"Starting on JS for `{config_name}`")
 
-        settings = config.get("config", {})
+        settings = config_dict.get("config", {})
 
         settings["version"] = cli_or_config(version, settings, "version", is_bool=False, default="latest")
 
-        if not (files := (files or config.get("css"))):
+        if not (files := (files or config_dict.get("css"))):
             raise NotFound("css")
 
         result[config_name] = _handle_files(
@@ -554,15 +590,40 @@ def build_css(
 
 
 # import version:
+@typing.overload
 def bundle_css(
-    files: list[str] = None,
+    files: list[str] | None = None,
     verbose: bool = False,
-    output: str | typing.IO = None,
+    output: None = None,
     minify: bool = True,
     use_cache: bool = True,
     save_hash: bool = False,
-    **settings,
-) -> Optional[str]:
+    **settings: typing.Any,
+) -> str: ...
+
+
+@typing.overload
+def bundle_css(
+    files: list[str] | None = None,
+    verbose: bool = False,
+    *,
+    output: str | typing.IO,
+    minify: bool = True,
+    use_cache: bool = True,
+    save_hash: bool = False,
+    **settings: typing.Any,
+) -> str | typing.IO: ...
+
+
+def bundle_css(
+    files: list[str] | None = None,
+    verbose: bool = False,
+    output: str | typing.IO | None = None,
+    minify: bool = True,
+    use_cache: bool = True,
+    save_hash: bool = False,
+    **settings: typing.Any,
+) -> str | typing.IO:
     """
     Importable version of 'build_css'.
     If output is left as None, the bundled code will be returned as a string
@@ -604,12 +665,12 @@ def build(
     config: str = DEFAULT_INPUT,
     verbose: bool = False,
     # defaults from config, can be overwritten:
-    output_js: str = None,  # DEFAULT_OUTPUT_JS
-    output_css: str = None,  # DEFAULT_OUTPUT_CSS
-    minify: bool = None,
-    use_cache: bool = None,
-    save_hash: bool = None,
-    version: str = None,
+    output_js: str | None = None,  # DEFAULT_OUTPUT_JS
+    output_css: str | None = None,  # DEFAULT_OUTPUT_CSS
+    minify: bool | None = None,
+    use_cache: bool | None = None,
+    save_hash: bool | None = None,
+    version: str | None = None,
     name: Optional[str] = None,
 ):
     """
@@ -685,7 +746,7 @@ def XOR(first, *extra):
     return result
 
 
-def dict_factory(cursor: sqlite3.Cursor, row: sqlite3.Row):
+def dict_factory(cursor: sqlite3.Cursor, row: tuple[typing.Any, ...]) -> dict[str, typing.Any]:
     """
     Return a dict of {column name: value} for an sqlite row.
     """
@@ -701,6 +762,7 @@ def assert_chmod_777(c: Context, filepath: str | list[str]):
     todos = []
     for fp in filepaths:
         resp = c.run(f'stat --format "%a  %n" {fp}', hide=True)
+        assert resp is not None
         chmod = resp.stdout.split(" ")[0]
         if chmod != "777":
             todos.append(fp)
@@ -725,7 +787,7 @@ def create_bundle_version_table():
         "created_at" TIMESTAMP,
         "changelog" TEXT,
         "contents" TEXT
-    );  
+    );
     """
     return sql
 
@@ -813,7 +875,7 @@ def db_connection(c: Context, config_path=DEFAULT_INPUT_LTS):
         DEFAULT_ASSETS_DB.unlink(missing_ok=True)
 
 
-def get_latest_version(db: sqlite3.Connection, filetype: str = None) -> dict:
+def get_latest_version(db: sqlite3.Connection, filetype: str | None = None) -> dict:
     query = ["SELECT *", "FROM bundle_version"]
 
     if filetype:
@@ -825,7 +887,7 @@ def get_latest_version(db: sqlite3.Connection, filetype: str = None) -> dict:
     return cur.fetchone() or {}
 
 
-def _update_assets_sql(c: Context, config: str = None):
+def _update_assets_sql(c: Context, config: str | None = None):
     """
     ... todo docs ...
     Should be done after each db.commit()
@@ -838,11 +900,11 @@ def _update_assets_sql(c: Context, config: str = None):
 
 
 @task()
-def update_assets_sql(c, config: str = None):
+def update_assets_sql(c, config: str | None = None):
     _update_assets_sql(c, config)
 
 
-def insert_version(c: Context, db: sqlite3.Connection, values: dict, config: str = None):
+def insert_version(c: Context, db: sqlite3.Connection, values: dict, config: str | None = None):
     columns = ", ".join(values.keys())
     placeholders = ":" + ", :".join(values.keys())
 
@@ -889,7 +951,7 @@ def confirm(prompt: str, force=False) -> bool:
     return force or truthy(input(prompt))
 
 
-def _decide_new_version(major: int, minor: int, patch: int, previous: dict, version: str):
+def _decide_new_version(major: int, minor: int, patch: int, previous: dict, version: str | None):
     if not any((version, major, minor, patch)):
         print("Previous version is:", previous.get("version", "0.0.0"))
         version = input("Which version would you like to publish? ")
@@ -908,6 +970,7 @@ def _decide_new_version(major: int, minor: int, patch: int, previous: dict, vers
         minor = previous.get("minor", 0)
         new_patch = previous.get("patch", 0) + 1
         version = f"{major}.{minor}.{new_patch}"
+    assert version is not None  # set by one of the branches above
     version_re = re.compile(r"^(\d{1,3})(\.\d{1,3})?(\.\d{1,3})?$")
     if not (groups := version_re.findall(version)):
         raise ValueError(f"Invalid version {version}. Please use the format major.major.patch (e.g. 3.5.0)")
@@ -920,14 +983,16 @@ def _decide_new_version(major: int, minor: int, patch: int, previous: dict, vers
     return major, minor, patch, version
 
 
-def calculate_file_hash(c: Context, filename: str | Path):
-    return c.run(f"sha1sum {filename}", hide=True).stdout.split(" ")[0]
+def calculate_file_hash(c: invoke.Context, filename: str | Path) -> str:
+    result = c.run(f"sha1sum {filename}", hide=True)
+    assert result is not None
+    return result.stdout.split(" ")[0]
 
 
 @task()
 def publish(
     c: Context,
-    version: str = None,
+    version: str | None = None,
     config: str = DEFAULT_INPUT_LTS,  # note: goes BEFORE 'css' so this one claims -c !
     major: bool = False,
     minor: bool = False,
@@ -1023,7 +1088,11 @@ def publish(
 
 
 def _should_publish(
-    c: Context, force: bool, output_filename: str | Path, previous_hash: str, filetype: typing.Literal["JS", "CSS"]
+    c: Context,
+    force: bool,
+    output_filename: str | Path,
+    previous_hash: str | None,
+    filetype: typing.Literal["JS", "CSS"],
 ):
     output_path = Path(output_filename)
 
@@ -1084,13 +1153,13 @@ def settings(
     configs = load_config(config)
 
     result = {}
-    for config_name, config in configs.items():
+    for config_name, config_dict in configs.items():
         if name and config_name != name:
             continue
         if verbose:
             print(f"Starting on JS for `{config_name}`")
 
-        settings = config.get("config", {})
+        settings = config_dict.get("config", {})
         re_settings = _regexify_settings(settings)
         settings = fill_variables(settings, re_settings)
 

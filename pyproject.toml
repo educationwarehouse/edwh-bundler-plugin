@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["uv_build>=0.12.4,<0.13"]
+build-backend = "uv_build"
 
 [project]
 name = "edwh-bundler-plugin"
@@ -32,9 +32,10 @@ version = "6.1.0"
 
 [project.optional-dependencies]
 dev = [
-    "hatch",
-    # "black",
+    "edwh",
     "pytest",
+    "ruff",
+    "ty",
 ]
 
 [project.urls]
@@ -118,6 +119,7 @@ line-length = 120
 [tool.ruff.lint]
 select = [
     "F", # pyflake error
+    "I", # isort
     "E", # pycodestyle error
     "W", # pycodestyle warning
     "Q", # quotes
@@ -138,10 +140,6 @@ unfixable = [
 ignore = [
     "RUF013" # implicit Optional
 ]
-
-[tool.isort]
-profile = "black"
-extend_skip_glob = ["*.bak/*"]
 
 [tool.coverage.run]
 source_pkgs = ["edwh_bundler_plugin", "tests"]

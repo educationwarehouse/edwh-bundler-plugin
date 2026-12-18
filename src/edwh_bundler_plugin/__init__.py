@@ -7,12 +7,12 @@ from edwarp import JIT, extract_contents_for_css, extract_contents_for_js
 from .bundler_plugin import build, build_css, build_js, bundle_css, bundle_js
 
 __all__ = [
+    "JIT",
     "build",
-    "build_js",
-    "bundle_js",
     "build_css",
+    "build_js",
     "bundle_css",
+    "bundle_js",
     "extract_contents_for_css",
     "extract_contents_for_js",
-    "JIT",
 ]
