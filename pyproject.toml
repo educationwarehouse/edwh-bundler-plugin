@@ -28,7 +28,7 @@ dependencies = [
     "edwh >= 1.8.0",
     "edwarp >= 0.2.0",
 ]
-version = "6.1.0"
+version = "6.1.1"
 
 [project.optional-dependencies]
 dev = [
